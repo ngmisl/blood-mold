@@ -13,6 +13,7 @@ WebAssembly.
 
 ## Use
 
+    blood pkg update         # once, for Blood's own test package
     blood test
     blood build blood_mold.main -o blood_mold --opt 3
     ./blood_mold --help
