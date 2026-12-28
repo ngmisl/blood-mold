@@ -1,0 +1,238 @@
+/// What the page calls. The page owns all memory and keeps the state of the mold, which is only the
+/// conductivities and the pressures; nothing here remembers anything between two calls.
+///
+/// Tubes come as `ends`, two nodes each; points as x and y in turn; walls as five numbers each: x1,
+/// y1, x2, y2 and r. Answers: 0 or a count is fine, below 0 is not.
+namespace blood_mold
+
+const NO_WAY: i32 = -1
+const BAD_INPUT: i32 = -2
+const NO_ANSWER: i32 = -3
+
+/// `counts` gets the numbers of nodes and tubes.
+@export("mold_ground")
+pub fn mold_ground(seed: u32, width: f64, height: f64, spacing: f64, mut points: [f64], mut ends: [u32], mut lengths: [f64], mut counts: [u32]) -> i32 {
+    let n = net(seed.to_u64(), width, height, spacing)
+    if points.len() < 2 * n.points.len() || ends.len() < 2 * n.tubes.len() || lengths.len() < n.tubes.len() || counts.len() < 2 { return BAD_INPUT }
+    for i in 0..n.points.len() {
+        points[2 * i] = n.points[i].x
+        points[2 * i + 1] = n.points[i].y
+    }
+    for e in 0..n.tubes.len() {
+        ends[2 * e] = n.tubes[e].u
+        ends[2 * e + 1] = n.tubes[e].v
+        lengths[e] = n.tubes[e].length
+    }
+    counts[0] = n.points.len().to_u32()
+    counts[1] = n.tubes.len().to_u32()
+    0
+}
+
+/// Gives the number of walls written.
+@export("mold_maze")
+pub fn mold_maze(seed: u32, cols: u32, rows: u32, loops: u32, cell: f64, r: f64, mut walls: [f64]) -> i32 {
+    if cols == 0u32 || rows == 0u32 { return BAD_INPUT }
+    let list = maze(seed.to_u64(), cols.to_u64(), rows.to_u64(), loops.to_u64(), cell, r)
+    if walls.len() < 5 * list.len() { return BAD_INPUT }
+    for i in 0..list.len() {
+        let w = list[i]
+        walls[5 * i] = w.a.x
+        walls[5 * i + 1] = w.a.y
+        walls[5 * i + 2] = w.b.x
+        walls[5 * i + 3] = w.b.y
+        walls[5 * i + 4] = w.r
+    }
+    list.len().to_i32()
+}
+
+/// Sets `open` to 0 for every tube that touches a wall and to 1 for the others. Gives the number of
+/// open tubes.
+@export("mold_cut")
+pub fn mold_cut(points: [f64], ends: [u32], walls: [f64], mut open: [u8]) -> i32 {
+    if open.len() * 2 != ends.len() { return BAD_INPUT }
+    let list = Vec.with_capacity<Wall>(walls.len() / 5)
+    for i in 0..walls.len() / 5 {
+        let w = walls[5 * i..5 * i + 5]
+        list.push(Wall { a: Point { x: w[0], y: w[1] }, b: Point { x: w[2], y: w[3] }, r: w[4] })
+    }
+    let count = 0i32
+    for e in 0..open.len() {
+        let p = point(points, ends[2 * e])
+        let q = point(points, ends[2 * e + 1])
+        let free = for i in 0..list.len() { if touches(list[i], p, q) { break false } } else { true }
+        open[e] = if free { 1u8 } else { 0u8 }
+        if free { count += 1 }
+    }
+    count
+}
+
+priv fn point(points: [f64], node: u32) -> Point {
+    let i = node.to_u64()
+    Point { x: points[2 * i], y: points[2 * i + 1] }
+}
+
+/// `how`: steps, dt, d_min, inflow, solver tolerance, then the response: 0 linear, 1 power,
+/// 2 sigmoid, and its mu, then the conductivity of a tube that has just been opened. Two nodes in `food` are a start and a goal. With more, every pair takes
+/// part, once and not in both directions, which gives the same mean and halves the work; pairs that
+/// a wall parts are left out. `pressure` has room for the nodes once per pair.
+///
+/// `report` gets: the largest relative change of a tube, the solver's rounds, the worst residual,
+/// the worst imbalance of a node, and the number of pairs that are joined.
+@export("mold_grow")
+pub fn mold_grow(ends: [u32], lengths: [f64], open: [u8], food: [u32], how: [f64], mut d: [f64], mut pressure: [f64], mut flux: [f64], mut report: [f64]) -> i32 {
+    let m = lengths.len()
+    let pairs = food.len() * (food.len() - 1) / 2
+    if ends.len() != 2 * m || open.len() != m || d.len() != m || flux.len() != m || food.len() < 2 || how.len() < 8 || report.len() < 5 { return BAD_INPUT }
+    let n = pressure.len() / pairs
+    try { grow_some(n, ends, lengths, open, food, how, mut d, mut pressure, mut flux, mut report)? } catch {
+        BadGraph { .. } => BAD_INPUT
+        NoFlow { .. } => NO_ANSWER
+    }
+}
+
+priv fn grow_some(n: u64, ends: [u32], lengths: [f64], open: [u8], food: [u32], how: [f64], mut d: [f64], mut pressure: [f64], mut flux: [f64], mut report: [f64]) -> i32 fails { BadGraph, NoFlow } {
+    // Only the open tubes are part of the mold's ground.
+    let g = open_graph(n, ends, lengths, open, d, how[7], food)?
+    let kept = Vec.with_capacity<Pair>(g.pairs.len())
+    let places = Vec.with_capacity<u64>(g.pairs.len())
+    let place = 0
+    for i in 0..g.pairs.len() {
+        let p = g.pairs[i]
+        if p.source > p.sink { continue }
+        if g.components[p.source.to_u64()] == g.components[p.sink.to_u64()] {
+            kept.push(p)
+            places.push(place)
+        }
+        place += 1
+    }
+    report[4] = kept.len().to_f64()
+    if kept.len() == 0 { return NO_WAY }
+    for i in 0..kept.len() { kept[i].weight = 1.0 / kept.len().to_f64() }
+    g.pairs = kept
+    let response = if how[5] == 1.0 { Response.Power { mu: how[6] } } else if how[5] == 2.0 { Response.Sigmoid { mu: how[6] } } else { Response.Linear }
+    let config = Config {
+        response, mode: if food.len() == 2 { Mode.Pair } else { Mode.AllPairsMean }
+        dt: how[1], d_min: how[2], inflow: how[3], tolerance: how[4], max_iterations: 4000u32
+    }
+    let s = mold(move g, config)?
+    for i in 0..places.len() {
+        for k in 0..n { s.pressure[i * n + k] = pressure[places[i] * n + k] }
+    }
+    let steps = how[0].to_u64()
+    let last = Step {}
+    let rounds = 0.0
+    for _ in 0..steps {
+        last = step(mut s)?
+        rounds = rounds + last.iterations.to_f64()
+    }
+    for i in 0..places.len() {
+        for k in 0..n { pressure[places[i] * n + k] = s.pressure[i * n + k] }
+    }
+    let at = 0
+    for e in 0..open.len() {
+        if open[e] == 0u8 {
+            d[e] = 0.0
+            flux[e] = 0.0
+            continue
+        }
+        d[e] = s.d[at]
+        flux[e] = s.flux[at]
+        at += 1
+    }
+    report[0] = last.change
+    report[1] = rounds
+    report[2] = last.residual
+    report[3] = last.imbalance
+    0
+}
+
+/// The open tubes only. One that was closed until now starts at `fresh`.
+priv fn open_graph(n: u64, ends: [u32], lengths: [f64], open: [u8], d: [f64], fresh: f64, food: [u32]) -> Graph fails { BadGraph } {
+    let tubes = Vec.with_capacity<Edge>(lengths.len())
+    for e in 0..lengths.len() {
+        if open[e] == 0u8 { continue }
+        tubes.push(Edge { u: ends[2 * e], v: ends[2 * e + 1], length: lengths[e], conductivity: if d[e] > 0.0 { d[e] } else { fresh } })
+    }
+    let points = Vec.with_capacity<Terminal>(food.len())
+    for i in 0..food.len() { points.push(Terminal { node: food[i] }) }
+    if food.len() == 2 {
+        let low = [points[0]]
+        let high = [points[1]]
+        if food[0] > food[1] {
+            low[0] = points[1]
+            high[0] = points[0]
+        }
+        return graph(n, tubes.view_of(), low, high)?
+    }
+    graph(n, tubes.view_of(), points.view_of(), points.view_of())?
+}
+
+priv fn whole_graph(n: u64, ends: [u32], lengths: [f64]) -> Graph fails { BadGraph } {
+    let tubes = Vec.with_capacity<Edge>(lengths.len())
+    for e in 0..lengths.len() { tubes.push(Edge { u: ends[2 * e], v: ends[2 * e + 1], length: lengths[e] }) }
+    graph(n, tubes.view_of(), [Terminal { node: 0u32 }], [Terminal { node: 1u32 }])?
+}
+
+priv fn flags(open: [u8]) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(open.len())
+    for e in 0..open.len() { out.push(open[e] != 0u8) }
+    out
+}
+
+priv fn hand_over(way: Option<Way>, mut path: [u32], mut length: [f64]) -> i32 {
+    let .Some(w) = way else { return NO_WAY }
+    if path.len() < w.nodes.len() || length.len() < 1 { return BAD_INPUT }
+    for i in 0..w.nodes.len() { path[i] = w.nodes[i] }
+    length[0] = w.length
+    w.nodes.len().to_i32()
+}
+
+/// Dijkstra's shortest way over the open tubes. Writes its nodes and its length, gives the number of
+/// nodes.
+@export("mold_shortest")
+pub fn mold_shortest(nodes: u32, ends: [u32], lengths: [f64], open: [u8], from: u32, to: u32, mut path: [u32], mut length: [f64]) -> i32 {
+    let g = try { whole_graph(nodes.to_u64(), ends, lengths)? } catch { BadGraph { .. } => { return BAD_INPUT } }
+    hand_over(shortest(g, flags(open).view_of(), from, to), mut path, mut length)
+}
+
+/// The way of the mold's strongest flow, from the pressures and flows of the last step.
+@export("mold_way")
+pub fn mold_way(nodes: u32, ends: [u32], lengths: [f64], flux: [f64], pressure: [f64], from: u32, to: u32, mut path: [u32], mut length: [f64]) -> i32 {
+    let g = try { whole_graph(nodes.to_u64(), ends, lengths)? } catch { BadGraph { .. } => { return BAD_INPUT } }
+    // The flow runs from the food point with the lower number to the other one.
+    if from < to { return hand_over(strongest(g, flux, pressure, from, to), mut path, mut length) }
+    hand_over(strongest(g, flux, pressure, to, from), mut path, mut length)
+}
+
+/// For a net between several food points, over the open tubes with at least `ratio` of the strongest
+/// one's conductivity (0 takes all open ones). `out` gets the mean of the shortest ways between two
+/// food points, the length of all those tubes together, and the number of pairs that are joined.
+@export("mold_net")
+pub fn mold_net(nodes: u32, ends: [u32], lengths: [f64], open: [u8], d: [f64], ratio: f64, food: [u32], mut out: [f64]) -> i32 {
+    if out.len() < 3 || d.len() != lengths.len() { return BAD_INPUT }
+    let g = try { whole_graph(nodes.to_u64(), ends, lengths)? } catch { BadGraph { .. } => { return BAD_INPUT } }
+    let use = flags(open)
+    let strong = surviving(d, ratio)
+    let all = 0.0
+    for e in 0..use.len() {
+        use[e] = use[e] && strong[e]
+        if use[e] { all = all + lengths[e] }
+    }
+    let sum = 0.0f64
+    let joined = 0.0f64
+    for i in 0..food.len() {
+        let r = reach(g, use.view_of(), food[i])
+        for j in i + 1..food.len() {
+            let far = r.distance[food[j].to_u64()]
+            if far.is_finite() {
+                sum = sum + far
+                joined = joined + 1.0
+            }
+        }
+    }
+    if joined == 0.0 { return NO_WAY }
+    out[0] = sum / joined
+    out[1] = all
+    out[2] = joined
+    0
+}

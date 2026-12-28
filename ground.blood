@@ -1,0 +1,140 @@
+/// Grounds to grow on: an uneven net of thin tubes over a board, mazes, and walls that cut tubes.
+namespace blood_mold
+
+@derive(Copy)
+pub struct Point { x: f64, y: f64 }
+
+pub struct Net { points: Vec<Point>, tubes: Vec<Edge> }
+
+/// A net of triangles over a board, each node pushed a little off its place, so that the mold finds
+/// no straight rails to follow. The same seed gives the same net.
+pub fn net(seed: u64, width: f64, height: f64, spacing: f64) -> Net {
+    let rng = std.rand.seeded(seed)
+    let cols = (width / spacing).floor().to_u64()
+    let rows = (height / (spacing * 0.866)).floor().to_u64()
+    let dx = width / cols.to_f64()
+    let dy = height / rows.to_f64()
+    let out = Net { points: [], tubes: [] }
+    for row in 0..rows {
+        let shift = if row % 2 == 0 { 0.25 } else { 0.75 }
+        for col in 0..cols {
+            let x = (col.to_f64() + shift) * dx + rng.range_f64(-0.24, 0.24) * dx
+            let y = (row.to_f64() + 0.5) * dy + rng.range_f64(-0.24, 0.24) * dy
+            out.points.push(Point { x, y })
+        }
+    }
+    for row in 0..rows {
+        for col in 0..cols {
+            let i = row * cols + col
+            if col + 1 < cols { join(mut out, i, i + 1) }
+            if row + 1 == rows { continue }
+            let below = i + cols
+            if row % 2 == 0 {
+                if col > 0 { join(mut out, i, below - 1) }
+                join(mut out, i, below)
+            } else {
+                join(mut out, i, below)
+                if col + 1 < cols { join(mut out, i, below + 1) }
+            }
+        }
+    }
+    out
+}
+
+priv fn join(mut n: Net, a: u64, b: u64) {
+    let length = std.f64.hypot(n.points[a].x - n.points[b].x, n.points[a].y - n.points[b].y)
+    n.tubes.push(Edge { u: a.to_u32(), v: b.to_u32(), length })
+}
+
+/// A piece of wall: everything within `r` of the line from `a` to `b`. A stone is a short one with
+/// a large `r`.
+@derive(Copy)
+pub struct Wall { a: Point, b: Point, r: f64 }
+
+/// A maze of `cols` by `rows` cells with `loops` extra openings, so that there is more than one way
+/// through. Each wall between two cells comes in three pieces, which can be taken away one by one.
+pub fn maze(seed: u64, cols: u64, rows: u64, loops: u64, cell: f64, r: f64) -> Vec<Wall> {
+    let rng = std.rand.seeded(seed)
+    // Passages to the right of a cell, and below it.
+    let right = Vec.filled<bool>(cols * rows, false)
+    let down = Vec.filled<bool>(cols * rows, false)
+    let seen = Vec.filled<bool>(cols * rows, false)
+    let trail: Vec<u64> = [0]
+    seen[0] = true
+    while trail.len() > 0 {
+        let at = trail[trail.len() - 1]
+        let ways = Vec.with_capacity<u64>(4)
+        if at % cols + 1 < cols && !seen[at + 1] { ways.push(at + 1) }
+        if at + cols < cols * rows && !seen[at + cols] { ways.push(at + cols) }
+        if at % cols > 0 && !seen[at - 1] { ways.push(at - 1) }
+        if at >= cols && !seen[at - cols] { ways.push(at - cols) }
+        if ways.len() == 0 {
+            trail.truncate(trail.len() - 1)
+            continue
+        }
+        let to = ways[rng.below(ways.len())]
+        open_between(mut right, mut down, cols, at, to)
+        seen[to] = true
+        trail.push(to)
+    }
+    let left = loops
+    let tries = 0u64
+    while left > 0 && tries < 10_000 {
+        tries += 1
+        let at = rng.below(cols * rows)
+        let sideways = rng.below(2) == 0
+        if sideways && at % cols + 1 < cols && !right[at] {
+            right[at] = true
+            left = left - 1
+        } else if !sideways && at + cols < cols * rows && !down[at] {
+            down[at] = true
+            left = left - 1
+        }
+    }
+    let walls = Vec.with_capacity<Wall>(cols * rows * 3)
+    for at in 0..cols * rows {
+        let x = (at % cols).to_f64() * cell
+        let y = (at / cols).to_f64() * cell
+        if at % cols + 1 < cols && !right[at] { wall(mut walls, Point { x: x + cell, y }, Point { x: x + cell, y: y + cell }, r) }
+        if at + cols < cols * rows && !down[at] { wall(mut walls, Point { x, y: y + cell }, Point { x: x + cell, y: y + cell }, r) }
+    }
+    walls
+}
+
+priv fn open_between(mut right: Vec<bool>, mut down: Vec<bool>, cols: u64, a: u64, b: u64) {
+    let low = std.num.min(a, b)
+    let high = std.num.max(a, b)
+    if high == low + 1 && cols > 1 { right[low] = true } else { down[low] = true }
+}
+
+priv fn wall(mut walls: Vec<Wall>, a: Point, b: Point, r: f64) {
+    for i in 0..3 {
+        let s = i.to_f64() / 3.0
+        let t = (i + 1).to_f64() / 3.0
+        walls.push(Wall { a: between(a, b, s), b: between(a, b, t), r })
+    }
+}
+
+priv fn between(a: Point, b: Point, t: f64) -> Point { Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+
+/// Does a tube from `p` to `q` touch the wall?
+pub fn touches(w: Wall, p: Point, q: Point) -> bool {
+    if std.num.max(p.x, q.x) < std.num.min(w.a.x, w.b.x) - w.r || std.num.min(p.x, q.x) > std.num.max(w.a.x, w.b.x) + w.r { return false }
+    if std.num.max(p.y, q.y) < std.num.min(w.a.y, w.b.y) - w.r || std.num.min(p.y, q.y) > std.num.max(w.a.y, w.b.y) + w.r { return false }
+    if side(w.a, w.b, p) * side(w.a, w.b, q) < 0.0 && side(p, q, w.a) * side(p, q, w.b) < 0.0 { return true }
+    let r2 = w.r * w.r
+    off(w.a, w.b, p) <= r2 || off(w.a, w.b, q) <= r2 || off(p, q, w.a) <= r2 || off(p, q, w.b) <= r2
+}
+
+priv fn side(a: Point, b: Point, p: Point) -> f64 { (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) }
+
+/// The squared distance of `p` from the line between `a` and `b`.
+priv fn off(a: Point, b: Point, p: Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let size = dx * dx + dy * dy
+    let t = if size > 0.0 { std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / size, 0.0, 1.0) } else { 0.0 }
+    let ex = a.x + t * dx - p.x
+    let ey = a.y + t * dy - p.y
+    ex * ex + ey * ey
+}

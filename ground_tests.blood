@@ -1,0 +1,52 @@
+namespace blood_mold
+
+test "the net joins every node and has no tube of length 0" {
+    let n = net(7u64, 9.0, 9.0, 0.3)
+    assert n.points.len() == 1020 && n.tubes.len() == 34 * 29 + 33 * 59
+    let g = graph(n.points.len(), n.tubes.view_of(), [Terminal { node: 0u32 }], [Terminal { node: 1u32 }])?
+    for i in 0..g.nodes { assert g.components[i] == 0u32 }
+    for e in 0..n.tubes.len() { assert n.tubes[e].length > 0.05 && n.tubes[e].length < 0.6 }
+    for i in 0..n.points.len() { assert n.points[i].x > 0.0 && n.points[i].x < 9.0 && n.points[i].y > 0.0 && n.points[i].y < 9.0 }
+}
+
+test "the same seed gives the same net, another one does not" {
+    let a = net(1u64, 3.0, 3.0, 0.3)
+    let b = net(1u64, 3.0, 3.0, 0.3)
+    let c = net(2u64, 3.0, 3.0, 0.3)
+    assert a.points[5].x == b.points[5].x && a.points[5].x != c.points[5].x
+}
+
+test "every cell of a maze can be reached, whatever the seed" (seed: u64) {
+    let cols = 8
+    // Without extra openings a maze of 8 by 8 has 112 places for walls and 63 passages.
+    let walls = maze(seed, cols, cols, 0, 1.0, 0.05)
+    assert walls.len() == 3 * (112 - 63)
+    assert maze(seed, cols, cols, 5, 1.0, 0.05).len() == 3 * (112 - 63 - 5)
+    // One node per cell, a tube wherever no wall stands between two of them.
+    let tubes = Vec.with_capacity<Edge>(112)
+    for i in 0..cols * cols {
+        if i % cols + 1 < cols { passage(mut tubes, walls, cols, i, i + 1) }
+        if i + cols < cols * cols { passage(mut tubes, walls, cols, i, i + cols) }
+    }
+    assert tubes.len() == 63
+    let g = graph(cols * cols, tubes.view_of(), [Terminal { node: 0u32 }], [Terminal { node: 1u32 }])?
+    for i in 0..g.nodes { assert g.components[i] == 0u32 }
+}
+
+fn passage(mut tubes: Vec<Edge>, walls: Vec<Wall>, cols: u64, a: u64, b: u64) {
+    let p = Point { x: (a % cols).to_f64() + 0.5, y: (a / cols).to_f64() + 0.5 }
+    let q = Point { x: (b % cols).to_f64() + 0.5, y: (b / cols).to_f64() + 0.5 }
+    for i in 0..walls.len() { if touches(walls[i], p, q) { return } }
+    tubes.push(Edge { u: a.to_u32(), v: b.to_u32(), length: 1.0 })
+}
+
+test "a wall cuts what crosses it and what comes too near" {
+    let w = Wall { a: Point { x: 0.0, y: 0.0 }, b: Point { x: 2.0, y: 0.0 }, r: 0.1 }
+    assert touches(w, Point { x: 1.0, y: -1.0 }, Point { x: 1.2, y: 1.0 })
+    assert touches(w, Point { x: 1.0, y: 0.05 }, Point { x: 1.0, y: 1.0 })
+    assert touches(w, Point { x: -1.0, y: 0.09 }, Point { x: 3.0, y: 0.09 })
+    assert !touches(w, Point { x: 1.0, y: 0.2 }, Point { x: 1.0, y: 1.0 })
+    assert !touches(w, Point { x: 2.2, y: -1.0 }, Point { x: 2.2, y: 1.0 })
+    let stone = Wall { a: Point { x: 5.0, y: 5.0 }, b: Point { x: 5.0, y: 5.0 }, r: 1.0 }
+    assert touches(stone, Point { x: 3.0, y: 5.5 }, Point { x: 7.0, y: 5.5 }) && !touches(stone, Point { x: 3.0, y: 6.5 }, Point { x: 7.0, y: 6.5 })
+}
