@@ -13,6 +13,8 @@ WebAssembly.
 
 Live: <https://ngmisl.github.io/awesome-blood/blood-mold.html>, a copy of that file.
 
+More tools and projects in Blood: [Awesome Blood](https://ngmisl.github.io/awesome-blood/).
+
 ## Use
 
     blood pkg update         # once, for Blood's own test package
