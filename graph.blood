@@ -1,0 +1,176 @@
+/// The ground the mold lives on: nodes, tubes between them, and the pairs of food points that
+/// drive the flow.
+namespace blood_mold
+
+pub struct BadGraph { why: str }
+
+/// One tube. `u < v` once it is in a `Graph`.
+@derive(Copy)
+pub struct Edge {
+    u: u32
+    v: u32
+    length: f64
+    conductivity: f64 = 1.0
+    reinforcement: f64 = 1.0
+    decay: f64 = 1.0
+}
+
+/// A food point.
+@derive(Copy)
+pub struct Terminal { node: u32, weight: f64 = 1.0 }
+
+@derive(Copy)
+pub struct Pair { source: u32, sink: u32, weight: f64 }
+
+/// The other end of a tube, seen from one node.
+@derive(Copy)
+pub struct Adjacent { node: u32, edge: u32 }
+
+/// Rows of neighbours, one after another: node `i` owns `adjacency[offsets[i] .. offsets[i + 1]]`,
+/// ascending by neighbour, then by edge.
+pub struct Graph {
+    nodes: u64
+    edges: Vec<Edge>
+    offsets: Vec<u32>
+    adjacency: Vec<Adjacent>
+    pairs: Vec<Pair>
+    /// Nodes with the same number can reach each other.
+    components: Vec<u32>
+}
+
+const NOWHERE: u32 = 0xffff_ffffu32
+const MOST_PAIRS: u64 = 4096
+
+fn positive(x: f64) -> bool { x.is_finite() && x > 0.0 }
+
+pub fn graph(nodes: u64, tubes: [Edge], sources: [Terminal], sinks: [Terminal]) -> Graph fails { BadGraph } {
+    if nodes >= NOWHERE.to_u64() || tubes.len() >= NOWHERE.to_u64() { fail BadGraph { why: "too large" } }
+    let edges = Vec.with_capacity<Edge>(tubes.len())
+    for i in 0..tubes.len() {
+        let e = tubes[i]
+        if e.u == e.v { fail BadGraph { why: "a tube from a node to itself" } }
+        if e.u.to_u64() >= nodes || e.v.to_u64() >= nodes { fail BadGraph { why: "a tube to a node that does not exist" } }
+        if !positive(e.length) || !positive(e.conductivity) || !positive(e.reinforcement) || !positive(e.decay) {
+            fail BadGraph { why: "a tube's values must be finite and above zero" }
+        }
+        if e.u > e.v {
+            let low = e.v
+            e.v = e.u
+            e.u = low
+        }
+        edges.push(e)
+    }
+    let from = terminals(sources, nodes)?
+    let to = terminals(sinks, nodes)?
+    let pairs = pair_up(from.view_of(), to.view_of())?
+    let g = Graph { nodes, edges, offsets: [], adjacency: [], pairs, components: [] }
+    fill_rows(mut g)
+    label_components(mut g)
+    g
+}
+
+/// Checked and in ascending order of their nodes.
+fn terminals(list: [Terminal], nodes: u64) -> Vec<Terminal> fails { BadGraph } {
+    let out = Vec.with_capacity<Terminal>(list.len())
+    for i in 0..list.len() {
+        let t = list[i]
+        if t.node.to_u64() >= nodes { fail BadGraph { why: "a food point on a node that does not exist" } }
+        if !positive(t.weight) { fail BadGraph { why: "a food point's weight must be finite and above zero" } }
+        let at = out.len()
+        while at > 0 && out[at - 1].node > t.node { at = at - 1 }
+        if at > 0 && out[at - 1].node == t.node { fail BadGraph { why: "the same food point twice" } }
+        out.push(t)
+        let k = out.len() - 1
+        while k > at {
+            out[k] = out[k - 1]
+            k = k - 1
+        }
+        out[at] = t
+    }
+    if out.len() == 0 { fail BadGraph { why: "no food point" } }
+    out
+}
+
+/// Every source with every sink. The weights are products, brought to a sum of 1.
+fn pair_up(sources: [Terminal], sinks: [Terminal]) -> Vec<Pair> fails { BadGraph } {
+    if sources.len() * sinks.len() > MOST_PAIRS { fail BadGraph { why: "too many pairs of food points" } }
+    let pairs = Vec.with_capacity<Pair>(sources.len() * sinks.len())
+    let total = 0.0
+    for i in 0..sources.len() {
+        for j in 0..sinks.len() {
+            if sources[i].node != sinks[j].node {
+                let weight = sources[i].weight * sinks[j].weight
+                total = total + weight
+                pairs.push(Pair { source: sources[i].node, sink: sinks[j].node, weight })
+            }
+        }
+    }
+    if pairs.len() == 0 { fail BadGraph { why: "no pair of two different food points" } }
+    if !positive(total) { fail BadGraph { why: "the weights of the food points overflow" } }
+    for i in 0..pairs.len() { pairs[i].weight = pairs[i].weight / total }
+    pairs
+}
+
+fn fill_rows(mut g: Graph) {
+    let offsets = Vec.filled<u32>(g.nodes + 1, 0u32)
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        offsets[e.u.to_u64() + 1] += 1u32
+        offsets[e.v.to_u64() + 1] += 1u32
+    }
+    for i in 0..g.nodes { offsets[i + 1] += offsets[i] }
+    let next = offsets.clone()
+    let adjacency = Vec.filled<Adjacent>(2 * g.edges.len(), Adjacent { node: 0u32, edge: 0u32 })
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        put(mut adjacency, mut next, e.u, Adjacent { node: e.v, edge: i.to_u32() })
+        put(mut adjacency, mut next, e.v, Adjacent { node: e.u, edge: i.to_u32() })
+    }
+    // Rows are short, so each is sorted by insertion.
+    for node in 0..g.nodes {
+        let start = offsets[node].to_u64()
+        let end = offsets[node + 1].to_u64()
+        for i in start..end {
+            let one = adjacency[i]
+            let k = i
+            while k > start && after(adjacency[k - 1], one) {
+                adjacency[k] = adjacency[k - 1]
+                k = k - 1
+            }
+            adjacency[k] = one
+        }
+    }
+    g.offsets = offsets
+    g.adjacency = adjacency
+}
+
+fn put(mut adjacency: Vec<Adjacent>, mut next: Vec<u32>, node: u32, a: Adjacent) {
+    let at = next[node.to_u64()]
+    adjacency[at.to_u64()] = a
+    next[node.to_u64()] = at + 1u32
+}
+
+fn after(a: Adjacent, b: Adjacent) -> bool { a.node > b.node || (a.node == b.node && a.edge > b.edge) }
+
+fn label_components(mut g: Graph) {
+    let labels = Vec.filled<u32>(g.nodes, NOWHERE)
+    let stack = Vec.with_capacity<u32>(g.nodes)
+    let count = 0u32
+    for root in 0..g.nodes {
+        if labels[root] != NOWHERE { continue }
+        labels[root] = count
+        stack.push(root.to_u32())
+        while stack.len() > 0 {
+            let node = stack.pop() ?? 0u32
+            for k in g.offsets[node.to_u64()].to_u64()..g.offsets[node.to_u64() + 1].to_u64() {
+                let to = g.adjacency[k].node
+                if labels[to.to_u64()] == NOWHERE {
+                    labels[to.to_u64()] = count
+                    stack.push(to)
+                }
+            }
+        }
+        count += 1u32
+    }
+    g.components = labels
+}

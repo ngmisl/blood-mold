@@ -1,0 +1,8 @@
+.blood/
+*.o
+*.wasm
+/blood_mold
+node_modules/
+
+# Blood writes it anew for its latest release.
+/package.lock

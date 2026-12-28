@@ -1,0 +1,120 @@
+/// The command line: graphs in, tubes out. The page does not need it.
+namespace blood_mold
+
+const HELP: str = """
+usage: blood_mold < graphs.json
+
+Reads a JSON list of graphs, lets the mold grow on each, and writes a JSON list of results.
+
+  [{ "name": "two ways", "nodes": 3,
+     "edges": [{ "u": 0, "v": 1, "length": 1.0 }, { "u": 1, "v": 2, "length": 1.0 },
+               { "u": 0, "v": 2, "length": 3.0 }],
+     "sources": [{ "node": 0 }], "sinks": [{ "node": 2 }] }]
+
+Per edge also: conductivity, reinforcement, decay. Per graph also: response (linear, power, sigmoid),
+mu, mode (pair, all), scope (surviving, all), dt, max_steps, tolerance, max_iterations, and `at`, a
+list of step numbers after which the conductivities are wanted too.
+"""
+
+@derive(Copy, std.Json)
+priv struct Tube { u: u32, v: u32, length: f64, conductivity: f64 = 1.0, reinforcement: f64 = 1.0, decay: f64 = 1.0 }
+
+@derive(Copy, std.Json)
+priv struct Food { node: u32, weight: f64 = 1.0 }
+
+@derive(std.Json)
+priv struct Case {
+    name: str = ""
+    nodes: u64
+    edges: Vec<Tube>
+    sources: Vec<Food>
+    sinks: Vec<Food>
+    response: str = "linear"
+    mu: f64 = 1.0
+    mode: str = "pair"
+    scope: str = "surviving"
+    dt: f64 = 8.0
+    max_steps: u32 = 2000
+    tolerance: f64 = 1e-10
+    max_iterations: u32 = 1000
+    at: Vec<u32> = []
+}
+
+@derive(std.Json)
+priv struct Result {
+    name: str
+    steps: u32 = 0
+    settled: bool = false
+    conductivity: Vec<f64> = []
+    /// After each step number asked for in `at`, then the flows and the solver's work until the last.
+    at: Vec<Vec<f64>> = []
+    flux: Vec<f64> = []
+    iterations: u64 = 0
+    error: str = ""
+}
+
+priv fn build(c: Case) -> Mold fails { BadGraph } {
+    let edges = Vec.with_capacity<Edge>(c.edges.len())
+    for i in 0..c.edges.len() {
+        let e = c.edges[i]
+        edges.push(Edge { u: e.u, v: e.v, length: e.length, conductivity: e.conductivity, reinforcement: e.reinforcement, decay: e.decay })
+    }
+    let g = graph(c.nodes, edges.view_of(), food(c.sources).view_of(), food(c.sinks).view_of())?
+    let response = match c.response {
+        "linear" => Response.Linear,
+        "power" => Response.Power { mu: c.mu },
+        "sigmoid" => Response.Sigmoid { mu: c.mu },
+        _ => fail BadGraph { why: "response is linear, power or sigmoid" },
+    }
+    let config = Config {
+        response, dt: c.dt, max_steps: c.max_steps, tolerance: c.tolerance, max_iterations: c.max_iterations
+        mode: if c.mode == "all" { Mode.AllPairsMean } else { Mode.Pair }
+        scope: if c.scope == "all" { Scope.All } else { Scope.Surviving }
+    }
+    mold(move g, config)?
+}
+
+priv fn food(list: Vec<Food>) -> Vec<Terminal> {
+    let out = Vec.with_capacity<Terminal>(list.len())
+    for i in 0..list.len() { out.push(Terminal { node: list[i].node, weight: list[i].weight }) }
+    out
+}
+
+priv fn stops(c: Case, mut r: Result) fails { BadGraph, NoFlow } {
+    let m = build(c)?
+    for i in 0..c.at.len() {
+        while m.steps < c.at[i] { r.iterations += step(mut m)?.iterations.to_u64() }
+        r.at.push(m.d.clone())
+    }
+    r.flux = m.flux.clone()
+}
+
+priv fn end(c: Case, mut r: Result) fails { BadGraph, NoFlow } {
+    let m = build(c)?
+    r.steps = run(mut m)?
+    r.settled = m.settled
+    r.conductivity = m.d.clone()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if std.os.args().len() > 0 { std.sys.Stdio.write_out(HELP)?; return 0 }
+    let text = try { std.sys.Stdio.read_all_bytes(200_000_000)?.to_str()? } catch { _ => { std.sys.Stdio.eprintln("cannot read the input"); return 2 } }
+    let cases = try { std.json.decode<Vec<Case>>(text)? } catch {
+        std.json.Bad { at, expected, .. } => { std.sys.Stdio.eprintln("not a list of graphs: expected $expected at byte $at"); return 2 }
+    }
+    let results = Vec.with_capacity<Result>(cases.len())
+    let code = 0u8
+    for i in 0..cases.len() {
+        let r = Result { name: cases[i].name.clone() }
+        try {
+            stops(cases[i], mut r)?
+            end(cases[i], mut r)?
+        } catch {
+            BadGraph { why } => { r.error = why; code = 1 }
+            NoFlow { why, .. } => { r.error = why; code = 1 }
+        }
+        results.push(r)
+    }
+    std.sys.Stdio.write_out("${std.json.encode(results)}\n")?
+    code
+}

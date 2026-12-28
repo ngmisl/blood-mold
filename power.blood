@@ -1,0 +1,114 @@
+/// `x` to the power of `y`, step by step as FreeBSD's `e_pow.c` does it, the version that the Rust
+/// `libm` crate uses too. `std.f64.pow` is as good, but rounds some results the other way, and then
+/// the port no longer matches the Rust engine to the last bit.
+///
+/// Origin: FreeBSD /usr/src/lib/msun/src/e_pow.c
+/// ====================================================
+/// Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+///
+/// Permission to use, copy, modify, and distribute this
+/// software is freely granted, provided that this notice
+/// is preserved.
+/// ====================================================
+///
+/// Changed: written in Blood, and only the part that a mold needs, `x >= 0` and `0 < y <= 1e6`.
+namespace blood_mold
+
+fn high_word(x: f64) -> i64 { (x.to_bits() >> 32u64).to_i64() }
+fn with_high(x: f64, high: i64) -> f64 { std.f64.from_bits((x.to_bits() & 0xffff_ffffu64) | (high.to_u64() << 32u64)) }
+fn low_zero(x: f64) -> f64 { std.f64.from_bits(x.to_bits() & 0xffff_ffff_0000_0000u64) }
+
+fn power(x: f64, y: f64) -> f64 {
+    if x == 1.0 || y == 1.0 || x == 0.0 { return x }
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y <= 0.0 || y > 1e6 { return std.f64.pow(x, y) }
+    if y == 2.0 { return x * x }
+    if y == 0.5 { return x.sqrt() }
+
+    // log2(x) in two pieces, t1 + t2.
+    let ax = x
+    let ix = high_word(ax)
+    let n = 0i64
+    if ix < 0x0010_0000 {
+        ax = ax * 9007199254740992.0
+        n = -53
+        ix = high_word(ax)
+    }
+    n = n + (ix >> 20) - 0x3ff
+    let j = ix & 0x000f_ffff
+    ix = j | 0x3ff0_0000
+    let k = 0i64
+    if j > 0x3988e {
+        if j < 0xbb67a { k = 1 } else {
+            n = n + 1
+            ix = ix - 0x0010_0000
+        }
+    }
+    ax = with_high(ax, ix)
+    let bp = if k == 1 { 1.5 } else { 1.0 }
+    let dp_h = if k == 1 { 5.84962487220764160156e-01 } else { 0.0 }
+    let dp_l = if k == 1 { 1.35003920212974897128e-08 } else { 0.0 }
+    let u = ax - bp
+    let v = 1.0 / (ax + bp)
+    let ss = u * v
+    let s_h = low_zero(ss)
+    let t_h = with_high(0.0, ((ix >> 1) | 0x2000_0000) + 0x0008_0000 + (k << 18))
+    let t_l = ax - (t_h - bp)
+    let s_l = v * ((u - s_h * t_h) - s_h * t_l)
+    let s2 = ss * ss
+    let r = s2 * s2 * (5.99999999999994648725e-01 + s2 * (4.28571428578550184252e-01 + s2 * (3.33333329818377432918e-01
+        + s2 * (2.72728123808534006489e-01 + s2 * (2.30660745775561754067e-01 + s2 * 2.06975017800338417784e-01)))))
+    r = r + s_l * (s_h + ss)
+    s2 = s_h * s_h
+    t_h = low_zero(3.0 + s2 + r)
+    t_l = r - ((t_h - 3.0) - s2)
+    u = s_h * t_h
+    v = s_l * t_h + t_l * ss
+    let p_h = low_zero(u + v)
+    let p_l = v - (p_h - u)
+    let z_h = 9.61796700954437255859e-01 * p_h
+    let z_l = -7.02846165095275826516e-09 * p_h + p_l * 9.61796693925975554329e-01 + dp_l
+    let t = n.to_f64()
+    let t1 = low_zero(((z_h + z_l) + dp_h) + t)
+    let t2 = z_l - (((t1 - t) - dp_h) - z_h)
+
+    // y * log2(x), again in two pieces.
+    let y1 = low_zero(y)
+    p_l = (y - y1) * t1 + y * t2
+    p_h = y1 * t1
+    let z = p_l + p_h
+    if z > 1024.0 || (z == 1024.0 && p_l + 8.0085662595372944372e-017 > z - p_h) { return std.f64.INFINITY }
+    if z < -1075.0 || (z == -1075.0 && p_l <= z - p_h) { return 0.0 }
+
+    // 2 to that power.
+    let top = high_word(z)
+    let i = top & 0x7fff_ffff
+    let whole = 0i64
+    if i > 0x3fe0_0000 {
+        let e = (i >> 20) - 0x3ff
+        // The sign bit stands apart: the original adds in 32 bits, where it cannot carry over.
+        let m = i + (0x0010_0000 >> (e + 1))
+        e = (m >> 20) - 0x3ff
+        let part = with_high(0.0, m - (m & (0x000f_ffff >> e)))
+        whole = ((m & 0x000f_ffff) | 0x0010_0000) >> (20 - e)
+        if z < 0.0 {
+            part = -part
+            whole = -whole
+        }
+        p_h = p_h - part
+    }
+    t = low_zero(p_l + p_h)
+    u = t * 6.93147182464599609375e-01
+    v = (p_l - (t - p_h)) * 6.93147180559945286227e-01 + t * -1.90465429995776804525e-09
+    z = u + v
+    let w = v - (z - u)
+    t = z * z
+    t1 = z - t * (1.66666666666666019037e-01 + t * (-2.77777777770155933842e-03 + t * (6.61375632143793436117e-05
+        + t * (-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08))))
+    r = (z * t1) / (t1 - 2.0) - (w + z * w)
+    z = 1.0 - (r - z)
+    let out = high_word(z) + whole * 0x0010_0000
+    if out >= 0x0010_0000 { return with_high(z, out) }
+    // Smaller than the smallest normal number: two exact halves of the scale, so it rounds once.
+    let scale = whole + 969
+    z * std.f64.from_bits((1023u64 - 969u64) << 52u64) * std.f64.from_bits((1023 + scale).to_u64() << 52u64)
+}

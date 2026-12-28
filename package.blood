@@ -1,0 +1,8 @@
+Package {
+    name: "blood_mold"
+    version: "0.1.0"
+    entry: "blood_mold.main"
+    caps: [.Env, .Stdio]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi { symbols: ["mold_*"] }
+}

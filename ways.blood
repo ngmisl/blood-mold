@@ -1,0 +1,87 @@
+/// Ways from one node to another: the shortest one, found by Dijkstra, and the one the mold's
+/// strongest flow takes.
+namespace blood_mold
+
+/// `edges` and `nodes` stand in the order of travel. There is one node more than edges.
+pub struct Way { length: f64 = 0.0, edges: Vec<u32> = [], nodes: Vec<u32> = [] }
+
+/// Positive floats sort like their bits, and equal distances like their nodes.
+@derive(Copy, std.Eq, std.Ord)
+priv struct Front { bits: u64, node: u32 }
+
+pub struct Reach { distance: Vec<f64>, through: Vec<u32> }
+
+/// Dijkstra's distances from `from` to every node over tubes where `open` is true. Infinite where no
+/// way leads. `through` is the tube each node was reached by.
+pub fn reach(g: Graph, open: [bool], from: u32) -> Reach {
+    let distance = Vec.filled<f64>(g.nodes, std.f64.INFINITY)
+    let through = Vec.filled<u32>(g.nodes, NOWHERE)
+    let heap = std.BinaryHeap.new<std.Reverse<Front>>()
+    distance[from.to_u64()] = 0.0
+    heap.push(std.Reverse.new(Front { bits: 0u64, node: from }))
+    while heap.pop() is .Some(top) {
+        let front = top.into_inner()
+        let i = front.node.to_u64()
+        let here = std.f64.from_bits(front.bits)
+        if here > distance[i] { continue }
+        for k in g.offsets[i].to_u64()..g.offsets[i + 1].to_u64() {
+            let a = g.adjacency[k]
+            if !open[a.edge.to_u64()] { continue }
+            let there = here + g.edges[a.edge.to_u64()].length
+            if there < distance[a.node.to_u64()] {
+                distance[a.node.to_u64()] = there
+                through[a.node.to_u64()] = a.edge
+                heap.push(std.Reverse.new(Front { bits: there.to_bits(), node: a.node }))
+            }
+        }
+    }
+    Reach { distance, through }
+}
+
+pub fn shortest(g: Graph, open: [bool], from: u32, to: u32) -> Option<Way> {
+    let r = reach(g, open, from)
+    if !r.distance[to.to_u64()].is_finite() { return .None }
+    let way = Way { length: r.distance[to.to_u64()] }
+    let at = to
+    way.nodes.push(at)
+    while at != from {
+        let e = r.through[at.to_u64()]
+        at = other_end(g, e, at)
+        way.edges.push(e)
+        way.nodes.push(at)
+    }
+    way.edges.reverse()
+    way.nodes.reverse()
+    .Some(way)
+}
+
+fn other_end(g: Graph, e: u32, node: u32) -> u32 {
+    let edge = g.edges[e.to_u64()]
+    if edge.u == node { edge.v } else { edge.u }
+}
+
+/// From `from`, at every fork, on along the tube with the strongest flow away from it. Flow runs
+/// from high to low pressure, so this never comes back to a node, and it ends at the sink.
+pub fn strongest(g: Graph, flux: [f64], pressure: [f64], from: u32, to: u32) -> Option<Way> {
+    let way = Way {}
+    let at = from
+    way.nodes.push(at)
+    while at != to {
+        let best = NOWHERE
+        let most = 0.0
+        for k in g.offsets[at.to_u64()].to_u64()..g.offsets[at.to_u64() + 1].to_u64() {
+            let a = g.adjacency[k]
+            let q = flux[a.edge.to_u64()]
+            if q > most && pressure[a.node.to_u64()] < pressure[at.to_u64()] {
+                most = q
+                best = a.edge
+            }
+        }
+        if best == NOWHERE { return .None }
+        way.length = way.length + g.edges[best.to_u64()].length
+        at = other_end(g, best, at)
+        way.edges.push(best)
+        way.nodes.push(at)
+    }
+    .Some(way)
+}

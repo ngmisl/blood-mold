@@ -1,0 +1,246 @@
+/// The mold itself, after Tero, Kobayashi and Nakagaki: a tube that carries much grows, a tube that
+/// carries little withers.
+namespace blood_mold
+
+@derive(Copy)
+pub enum Response { Linear, Power { mu: f64 }, Sigmoid { mu: f64 } }
+
+/// `Pair`: one source, one sink. `AllPairsMean`: the weighted mean of the flows of all pairs, solved
+/// one after another in every step.
+@derive(Copy, std.Eq)
+pub enum Mode { Pair, AllPairsMean }
+
+/// Which tubes have to be at rest before the mold counts as settled.
+@derive(Copy, std.Eq)
+pub enum Scope { Surviving, All }
+
+@derive(Copy)
+pub struct Config {
+    response: Response = .Linear
+    mode: Mode = .Pair
+    dt: f64 = 8.0
+    gamma: f64 = 1.0
+    d_min: f64 = 1e-9
+    inflow: f64 = 1.0
+    max_steps: u32 = 2000u32
+    epsilon: f64 = 1e-6
+    window: u32 = 8u32
+    scope: Scope = .Surviving
+    prune_ratio: f64 = 1e-3
+    tolerance: f64 = 1e-10
+    max_iterations: u32 = 1000u32
+}
+
+/// How strongly a flow feeds its tube.
+pub fn respond(r: Response, q: f64) -> f64 {
+    match r {
+        .Linear => q,
+        .Power { mu } => power(q, mu),
+        .Sigmoid { mu } => {
+            let t = power(q, mu)
+            if t.is_finite() { t / (1.0 + t) } else { 1.0 }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Span { start: u64, end: u64 }
+
+@derive(Copy)
+pub struct Step { change: f64 = 0.0, iterations: u32 = 0u32, residual: f64 = 0.0, imbalance: f64 = 0.0 }
+
+pub struct Mold {
+    graph: Graph
+    config: Config
+    d: Vec<f64>
+    conductance: Vec<f64>
+    /// The size of each tube's flow in the last step.
+    flux: Vec<f64>
+    /// The pressures of every pair, one after another. The next step starts from them.
+    pressure: Vec<f64>
+    settled: bool = false
+    steps: u32 = 0u32
+    priv signed: Vec<f64>
+    priv balance: Vec<f64>
+    priv rhs: Vec<f64>
+    priv a: Laplacian
+    priv solver: Pcg
+    priv spans: Vec<Span>
+    priv free: Vec<u32>
+    priv sum: Vec<f64>
+    priv before: Vec<f64>
+    priv mask: Vec<bool>
+    priv mask_before: Vec<bool>
+    priv fill: u32 = 0u32
+    priv windows: u32 = 0u32
+}
+
+pub fn mold(move g: Graph, config: Config) -> Mold fails { BadGraph } {
+    if config.mode == Mode.Pair && g.pairs.len() != 1 { fail BadGraph { why: "one source and one sink are needed" } }
+    let spans = Vec.with_capacity<Span>(g.pairs.len())
+    let free = Vec.with_capacity<u32>(g.nodes)
+    for i in 0..g.pairs.len() {
+        let here = g.components[g.pairs[i].source.to_u64()]
+        if here != g.components[g.pairs[i].sink.to_u64()] { fail BadGraph { why: "no way between two food points" } }
+        // The first node that can be reached is held at pressure 0; the others are unknowns.
+        let start = free.len()
+        let grounded = false
+        for node in 0..g.nodes {
+            if g.components[node] != here { continue }
+            if grounded { free.push(node.to_u32()) } else { grounded = true }
+        }
+        spans.push(Span { start, end: free.len() })
+    }
+    let n = g.nodes
+    let m = g.edges.len()
+    let d = Vec.with_capacity<f64>(m)
+    for e in 0..m { d.push(g.edges[e].conductivity) }
+    let a = laplacian(g)
+    let pairs = g.pairs.len()
+    Mold {
+        graph: g, config, d, conductance: Vec.filled<f64>(m, 0.0), flux: Vec.filled<f64>(m, 0.0)
+        pressure: Vec.filled<f64>(pairs * n, 0.0), signed: Vec.filled<f64>(m, 0.0)
+        balance: Vec.filled<f64>(n, 0.0), rhs: Vec.filled<f64>(n, 0.0), a, solver: pcg(n), spans, free
+        sum: Vec.filled<f64>(m, 0.0), before: Vec.filled<f64>(m, 0.0)
+        mask: Vec.filled<bool>(m, false), mask_before: Vec.filled<bool>(m, false)
+    }
+}
+
+pub fn step(mut s: Mold) -> Step fails { NoFlow } {
+    for e in 0..s.d.len() { s.conductance[e] = s.d[e] / s.graph.edges[e].length }
+    assemble(mut s.a, s.graph.edges.view_of(), s.conductance.view_of())
+    let done = Step {}
+    if s.config.mode == Mode.Pair {
+        done = solve_pair(mut s, 0)?
+        for e in 0..s.flux.len() { s.flux[e] = s.signed[e].abs() }
+    } else {
+        for e in 0..s.flux.len() { s.flux[e] = 0.0 }
+        for i in 0..s.graph.pairs.len() {
+            let weight = s.graph.pairs[i].weight
+            let one = solve_pair(mut s, i)?
+            for e in 0..s.flux.len() { s.flux[e] = s.flux[e] + weight * s.signed[e].abs() }
+            done.iterations += one.iterations
+            if one.residual > done.residual { done.residual = one.residual }
+            if one.imbalance > done.imbalance { done.imbalance = one.imbalance }
+        }
+    }
+    done.change = grow(mut s)?
+    s.steps += 1u32
+    close_window(mut s)
+    done
+}
+
+/// Steps until the mold has settled, or `max_steps`. Gives the number of steps.
+pub fn run(mut s: Mold) -> u32 fails { NoFlow } {
+    s.settled = false
+    let steps = 0u32
+    while steps < s.config.max_steps {
+        let _ = step(mut s)?
+        steps += 1u32
+        if s.settled { break }
+    }
+    steps
+}
+
+fn solve_pair(mut s: Mold, index: u64) -> Step fails { NoFlow } {
+    let pair = s.graph.pairs[index]
+    let source = pair.source.to_u64()
+    let sink = pair.sink.to_u64()
+    let n = s.graph.nodes
+    let inflow = s.config.inflow
+    s.rhs[source] = inflow
+    s.rhs[sink] = -inflow
+    let span = s.spans[index]
+    let solved = solve(
+        mut s.solver, s.a, s.free.view_of()[span.start..span.end], s.rhs.view_of()
+        mut s.pressure.slice_mut(index * n, index * n + n), s.config.tolerance, s.config.max_iterations
+    )?
+    for i in 0..n { s.balance[i] = 0.0 }
+    let p = index * n
+    for e in 0..s.signed.len() {
+        let u = s.graph.edges[e].u.to_u64()
+        let v = s.graph.edges[e].v.to_u64()
+        let q = s.conductance[e] * (s.pressure[p + u] - s.pressure[p + v])
+        s.signed[e] = q
+        s.balance[u] = s.balance[u] + q
+        s.balance[v] = s.balance[v] - q
+    }
+    let worst = 0.0
+    for i in 0..n {
+        let gap = (s.balance[i] - s.rhs[i]).abs()
+        if gap > worst { worst = gap }
+    }
+    s.rhs[source] = 0.0
+    s.rhs[sink] = 0.0
+    Step { iterations: solved.iterations, residual: solved.residual, imbalance: worst / inflow }
+}
+
+/// `dD/dt = f(|Q|) - gamma D`, with the decay taken at the end of the step.
+fn grow(mut s: Mold) -> f64 fails { NoFlow } {
+    let c = s.config
+    let most = 0.0
+    for e in 0..s.d.len() {
+        let edge = s.graph.edges[e]
+        let d = s.d[e]
+        let next = (d + c.dt * edge.reinforcement * respond(c.response, s.flux[e])) / (1.0 + c.dt * c.gamma * edge.decay)
+        if !next.is_finite() { fail NoFlow { why: "a tube grew beyond all numbers" } }
+        if next < c.d_min { next = c.d_min }
+        let change = (next - d).abs() / d
+        if change > most { most = change }
+        s.d[e] = next
+    }
+    most
+}
+
+/// The mold has settled when the means of two windows in a row agree, the same tubes survive in
+/// both, and no withered tube is growing back.
+fn close_window(mut s: Mold) {
+    for e in 0..s.d.len() { s.sum[e] = s.sum[e] + s.d[e] }
+    s.fill += 1u32
+    if s.fill < s.config.window { return }
+    let width = s.config.window.to_f64()
+    let surviving = s.config.scope == Scope.Surviving
+    if surviving {
+        let largest = 0.0
+        for e in 0..s.sum.len() {
+            let mean = s.sum[e] / width
+            if mean > largest { largest = mean }
+        }
+        let threshold = s.config.prune_ratio * largest
+        for e in 0..s.sum.len() { s.mask[e] = s.sum[e] / width >= threshold }
+    }
+    if s.windows >= 1u32 {
+        let delta = 0.0
+        let climbing = 0.0
+        let same = true
+        for e in 0..s.sum.len() {
+            let mean = s.sum[e] / width
+            let previous = s.before[e]
+            if s.mask[e] != s.mask_before[e] { same = false }
+            if surviving && !s.mask[e] {
+                let growth = (mean - previous) / previous
+                if growth > climbing { climbing = growth }
+                continue
+            }
+            let change = (mean - previous).abs() / previous
+            if change > delta { delta = change }
+        }
+        if delta < s.config.epsilon && (!surviving || (same && climbing < s.config.epsilon)) { s.settled = true }
+    }
+    for e in 0..s.sum.len() {
+        s.before[e] = s.sum[e] / width
+        s.sum[e] = 0.0
+        s.mask_before[e] = s.mask[e]
+    }
+    s.windows += 1u32
+    s.fill = 0u32
+}
+
+/// The tubes with at least `ratio` of the strongest one's conductivity.
+pub fn surviving(d: [f64], ratio: f64) -> Vec<bool> {
+    let largest = 0.0
+    for e in 0..d.len() { if d[e] > largest { largest = d[e] } }
+    let out = Vec.with_capacity<bool>(d.len())
+    for e in 0..d.len() { out.push(d[e] >= ratio * largest) }
+    out
+}

@@ -1,0 +1,182 @@
+namespace blood_mold
+
+fn chain(ends: [(u32, u32, f64)]) -> Vec<Edge> {
+    let out = Vec.with_capacity<Edge>(ends.len())
+    for i in 0..ends.len() { out.push(Edge { u: ends[i].0, v: ends[i].1, length: ends[i].2 }) }
+    out
+}
+
+/// A direct way of 2 and a detour of 3.
+fn two_ways() -> Graph fails { BadGraph } {
+    let tubes = chain([(0u32, 1u32, 1.0), (1u32, 4u32, 1.0), (0u32, 2u32, 1.0), (2u32, 3u32, 1.0), (3u32, 4u32, 1.0)])
+    graph(5, tubes.view_of(), [Terminal { node: 0u32 }], [Terminal { node: 4u32 }])?
+}
+
+test "the mold keeps the shorter of two ways" {
+    let m = mold(two_ways()?, Config {})?
+    let _ = run(mut m)?
+    assert m.settled
+    assert surviving(m.d.view_of(), 1e-3) == [true, true, false, false, false]
+    assert (m.d[0] - 1.0).abs() < 1e-6 && m.d[2] < 1e-8
+}
+
+test "what flows into a node flows out of it" {
+    let m = mold(two_ways()?, Config {})?
+    for _ in 0..20 {
+        let s = step(mut m)?
+        assert s.residual <= 1e-10 && s.imbalance < 1e-9
+    }
+}
+
+test "tubes side by side share an entry and add up" {
+    let tubes = chain([(0u32, 1u32, 1.0), (1u32, 0u32, 4.0)])
+    let m = mold(graph(2, tubes.view_of(), [Terminal { node: 0u32 }], [Terminal { node: 1u32 }])?, Config { dt: 1.0 })?
+    let _ = step(mut m)?
+    // Conductances 1 and 1/4, so 4/5 and 1/5 of the flow.
+    assert (m.flux[0] - 0.8).abs() < 1e-12 && (m.flux[1] - 0.2).abs() < 1e-12
+    assert (m.d[0] - 0.9).abs() < 1e-12
+}
+
+fn refused(tubes: [Edge], from: u32, to: u32) -> bool {
+    try {
+        let _ = mold(graph(4, tubes, [Terminal { node: from }], [Terminal { node: to }])?, Config {})?
+        false
+    } catch { BadGraph { .. } => true }
+}
+
+test "bad graphs are refused" {
+    assert refused([Edge { u: 1u32, v: 1u32, length: 1.0 }], 0u32, 1u32)
+    assert refused([Edge { u: 0u32, v: 9u32, length: 1.0 }], 0u32, 1u32)
+    assert refused([Edge { u: 0u32, v: 1u32, length: 0.0 }], 0u32, 1u32)
+    assert refused([Edge { u: 0u32, v: 1u32, length: std.f64.NAN }], 0u32, 1u32)
+    assert refused([Edge { u: 0u32, v: 1u32, length: 1.0 }], 0u32, 0u32)
+    // No way between the two.
+    assert refused([Edge { u: 0u32, v: 1u32, length: 1.0 }], 0u32, 3u32)
+    assert !refused([Edge { u: 0u32, v: 1u32, length: 1.0 }], 0u32, 1u32)
+}
+
+/// A maze of 36 cells with a way of 12 and one of 16 corridors.
+const MAZE_NODES: u64 = 36
+const MAZE: [(u32, u32); 36] = [
+    (0, 5), (1, 8), (2, 3), (2, 11), (3, 4), (4, 5), (4, 12), (5, 6), (6, 7), (6, 13), (7, 8), (8, 9),
+    (9, 10), (10, 14), (11, 15), (12, 16), (13, 17), (14, 19), (15, 20), (17, 18), (19, 22), (20, 23),
+    (21, 25), (22, 29), (23, 30), (24, 25), (24, 32), (25, 26), (26, 33), (27, 28), (27, 35), (28, 29),
+    (30, 31), (31, 32), (33, 34), (34, 35)
+]
+
+fn maze_ground() -> Graph fails { BadGraph } {
+    let tubes = Vec.with_capacity<Edge>(MAZE.len())
+    for i in 0..MAZE.len() { tubes.push(Edge { u: MAZE[i].0, v: MAZE[i].1, length: 1.0 }) }
+    graph(MAZE_NODES, tubes.view_of(), [Terminal { node: 15u32 }], [Terminal { node: 19u32 }])?
+}
+
+test "the maze settles after as many steps as in the Rust engine" {
+    let m = mold(maze_ground()?, Config {})?
+    assert run(mut m)? == 72u32 && m.settled
+    let all = mold(maze_ground()?, Config { scope: .All })?
+    assert run(mut all)? == 104u32 && all.settled
+    let left = 0.0f64
+    let strong = surviving(m.d.view_of(), 1e-3)
+    for e in 0..strong.len() { if strong[e] { left = left + 1.0 } }
+    assert left == 12.0
+    let open = Vec.filled<bool>(MAZE.len(), true)
+    assert (shortest(m.graph, open.view_of(), 15u32, 19u32) ?? Way {}).length == 12.0
+}
+
+/// The best way that differs from `best` in at least one tube.
+fn second_best(g: Graph, best: Way, from: u32, to: u32) -> Option<Way> {
+    let open = Vec.filled<bool>(g.edges.len(), true)
+    let found: Option<Way> = .None
+    for i in 0..best.edges.len() {
+        let e = best.edges[i].to_u64()
+        open[e] = false
+        if shortest(g, open.view_of(), from, to) is .Some(way) {
+            let better = if found is .Some(old) { way.length < old.length } else { true }
+            if better { found = .Some(way) }
+        }
+        open[e] = true
+    }
+    found
+}
+
+/// The oracle: over random graphs whose best way is at least 5 % shorter than the second best, the
+/// tubes that survive are exactly Dijkstra's shortest way, whatever the tubes started with.
+test "the mold finds Dijkstra's way" {
+    let cases = 0u64
+    let from_below = 0u64
+    let seed = 0u64
+    while cases < 256 {
+        seed += 1u64
+        assert seed < 5000u64
+        let rng = std.rand.seeded(seed)
+        let n = 6 + rng.below(7)
+        let tubes = Vec.with_capacity<Edge>(24)
+        for i in 1..n { tubes.push(chance(mut rng, i, rng.below(i))) }
+        for _ in 0..rng.below(7) {
+            let a = rng.below(n)
+            let b = rng.below(n)
+            if a != b { tubes.push(chance(mut rng, a, b)) }
+        }
+        let to = (n - 1).to_u32()
+        let g = graph(n, tubes.view_of(), [Terminal { node: 0u32 }], [Terminal { node: to }])?
+        let open = Vec.filled<bool>(tubes.len(), true)
+        let best = shortest(g, open.view_of(), 0u32, to) ?? Way {}
+        let .Some(second) = second_best(g, best, 0u32, to) else { continue }
+        if second.length < 1.05 * best.length { continue }
+        cases += 1
+        let started = Vec.with_capacity<f64>(tubes.len())
+        for e in 0..tubes.len() { started.push(tubes[e].conductivity) }
+        let first = surviving(started.view_of(), 1e-3)
+        let below = false
+        let expected = Vec.filled<bool>(tubes.len(), false)
+        for i in 0..best.edges.len() {
+            expected[best.edges[i].to_u64()] = true
+            if !first[best.edges[i].to_u64()] { below = true }
+        }
+        if below { from_below += 1 }
+        let m = mold(move g, Config { max_steps: 60_000u32, tolerance: 1e-6, max_iterations: 20_000u32 })?
+        let _ = run(mut m)?
+        assert m.settled
+        assert surviving(m.d.view_of(), 1e-3) == expected
+        let flow = strongest(m.graph, m.flux.view_of(), m.pressure.view_of(), 0u32, to) ?? Way {}
+        assert flow.edges == best.edges && flow.length == best.length
+    }
+    // In these a tube of the best way starts below the threshold and has to grow back.
+    assert from_below == 201
+}
+
+fn chance(mut rng: std.rand.Rng, a: u64, b: u64) -> Edge {
+    let length = 1.0 + (1 + rng.below(899)).to_f64() / 100.0
+    let d = 1.0f64
+    for _ in 0..rng.below(10) { d = d / 10.0 }
+    Edge { u: a.to_u32(), v: b.to_u32(), length, conductivity: d }
+}
+
+test "all pairs together share the flow" {
+    // A star with three arms: each pair runs through the middle, every arm carries two pairs of three.
+    let tubes = chain([(0u32, 3u32, 1.0), (1u32, 3u32, 1.0), (2u32, 3u32, 1.0)])
+    let food = [Terminal { node: 0u32 }, Terminal { node: 1u32 }, Terminal { node: 2u32 }]
+    let m = mold(graph(4, tubes.view_of(), food, food)?, Config { mode: .AllPairsMean })?
+    let _ = run(mut m)?
+    assert m.settled
+    for e in 0..3 { assert (m.d[e] - 2.0 / 3.0).abs() < 1e-6 }
+}
+
+test "powers match the C library to the bit" {
+    let cases: [(f64, f64, u64); 11] = [
+        (0.1, 1.3, 0x3fa9a9294b8536eau64),
+        (0.7, 0.8, 0x3fe80e68263b1bfau64),
+        (1e-9, 1.8, 0x3c922fa4b9ed5227u64),
+        (3.7e-300, 1.05, 0x2fa7a555u64),
+        (12.5, 0.33, 0x400269239b7f1211u64),
+        (1e-200, 1.6, 0x7e8u64),
+        (0.9999999, 17.0, 0x3feffffc6f51f755u64),
+        (5e-324, 0.6, 0x17a8406003b2aecdu64),
+        (1e-170, 1.88, 0x13dcu64),
+        (2.0, 1023.5, 0x7fe6a09e667f3bccu64),
+        (3.0, 700.0, 0x7ff0000000000000u64),
+    ]
+    for i in 0..cases.len() { assert power(cases[i].0, cases[i].1).to_bits() == cases[i].2 }
+    assert power(0.0, 1.5) == 0.0 && power(1.0, 7.0) == 1.0 && power(3.0, 2.0) == 9.0 && power(4.0, 0.5) == 2.0
+    assert respond(.Sigmoid { mu: 1.0 }, 1.0) == 0.5
+}
