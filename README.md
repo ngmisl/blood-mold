@@ -11,6 +11,8 @@ lets more through. Between one start and one goal, what remains is the shortest 
 points. Draw walls, erase them, move the food. One file, no server; the mold runs in it as
 WebAssembly.
 
+Live: <https://ngmisl.github.io/awesome-blood/blood-mold.html>, a copy of that file.
+
 ## Use
 
     blood pkg update         # once, for Blood's own test package

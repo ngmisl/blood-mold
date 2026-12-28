@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!-- blood-mold, https://github.com/ngmisl/blood-mold, SPDX-License-Identifier: LicenseRef-MITNC-1.0 -->
 <title>Slime mold pathfinder</title>
 <meta name="claude:search" content="A live slime mold simulation that finds the shortest way through a maze, around stones, or between several food points. People draw and erase walls with a finger or mouse, move the food, and watch the yellow veins find another way, next to Dijkstra's shortest path. Also called Physarum solver or Tero, Kobayashi and Nakagaki model. Yellow veins on dark moss green, written in Blood and run as WebAssembly.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -176,7 +177,7 @@ button[aria-pressed=true] { background: var(--mold); color: var(--on-mold); }
       <p>With several food points, fluid runs between every two of them, and growth levels off in tubes that are already thick. What remains is a compromise: little tube in all, no long detours, and often a second way in case one breaks.</p>
       <p>Drag the food to move it, or select it and use the arrow keys. Dijkstra's algorithm works out the shortest way on the same net, for comparison only; the mold is never told.</p>
     </div>
-    <p class="small">The ground is 90 long on each side. The rule is from <a href="https://doi.org/10.1016/j.jtbi.2006.07.015">Tero, Kobayashi and Nakagaki, 2007</a>; the living mold solved a maze in <a href="https://doi.org/10.1038/35035159">Nakagaki, Yamada and Tóth, 2000</a>. The mold, the net, the mazes and Dijkstra's algorithm are written in Blood and run in your browser as WebAssembly.</p>
+    <p class="small">The ground is 90 long on each side. The rule is from <a href="https://doi.org/10.1016/j.jtbi.2006.07.015">Tero, Kobayashi and Nakagaki, 2007</a>; the living mold solved a maze in <a href="https://doi.org/10.1038/35035159">Nakagaki, Yamada and Tóth, 2000</a>. The mold, the net, the mazes and Dijkstra's algorithm are written in Blood and run in your browser as WebAssembly. The code is <a href="https://github.com/ngmisl/blood-mold">on GitHub</a>.</p>
   </section>
 </main>
 
