@@ -1,5 +1,7 @@
 # blood-mold
 
+[![Awesome Blood](https://img.shields.io/badge/Awesome-Blood-7a1f2b)](https://ngmisl.github.io/awesome-blood/)
+
 A slime mold that finds short ways, written in [Blood](https://github.com/anomalyco/blood). It is a
 port of the author's own Rust engine, based on the model by Tero, Kobayashi and Nakagaki (2007).
 
